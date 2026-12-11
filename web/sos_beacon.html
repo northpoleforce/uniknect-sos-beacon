@@ -1042,6 +1042,15 @@
       return String(s ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]));
     }
 
+    function safeMapUrl(value) {
+      try {
+        const url = new URL(value);
+        return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+      } catch (_) {
+        return "";
+      }
+    }
+
     function showToast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
@@ -1178,20 +1187,21 @@
       if (!alerts.length) {
         listEl.innerHTML = `<div style="text-align:center;color:var(--ink-muted);padding:24px 0;">暂无告警记录。可点击右侧演练按钮，或长按开发板按键与跌落触发。</div>`;
       } else {
-        listEl.innerHTML = alerts.map(a => {
+        listEl.innerHTML = alerts.map((a, index) => {
           const isSel = a.event_id === state.selectedAlertId;
-          const retryHtml = a.queued_retry ? `<span class="badge b-fall">弱网补传 ×${a.retry_count || 1}</span>` : "";
-          const dupHtml = a.dup_count > 0 ? `<span class="badge b-low_battery">已去重 ${a.dup_count}</span>` : "";
-          const followHtml = a.followup_count > 0 ? `<span class="badge b-RESOLVED">GNSS 补发 (${a.followup_count})</span>` : "";
+          const mapUrl = safeMapUrl(a.latest_amap_url);
+          const retryHtml = a.queued_retry ? `<span class="badge b-fall">弱网补传 ×${escapeHtml(a.retry_count || 1)}</span>` : "";
+          const dupHtml = a.dup_count > 0 ? `<span class="badge b-low_battery">已去重 ${escapeHtml(a.dup_count)}</span>` : "";
+          const followHtml = a.followup_count > 0 ? `<span class="badge b-RESOLVED">GNSS 补发 (${escapeHtml(a.followup_count)})</span>` : "";
           const actions = `
-            <div style="display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center;" onclick="event.stopPropagation()">
-              ${a.status === "ACTIVE" ? `<button class="sm ok" type="button" onclick="ackAlert('${escapeHtml(a.device_id)}','${escapeHtml(a.event_id)}')">确认受理 ACK</button>` : ""}
-              ${a.status !== "RESOLVED" ? `<button class="sm" type="button" onclick="resolveAlert('${escapeHtml(a.device_id)}','${escapeHtml(a.event_id)}')">结案解除</button>` : ""}
-              ${a.latest_amap_url ? `<a href="${escapeHtml(a.latest_amap_url)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;margin-left:2px;">打开高德地图 ↗</a>` : ""}
+            <div class="alert-actions" style="display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center;">
+              ${a.status === "ACTIVE" ? `<button class="sm ok alert-ack" type="button">确认受理 ACK</button>` : ""}
+              ${a.status !== "RESOLVED" ? `<button class="sm alert-resolve" type="button">结案解除</button>` : ""}
+              ${mapUrl ? `<a href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;margin-left:2px;">打开高德地图 ↗</a>` : ""}
             </div>
           `;
           return `
-            <div class="alert-item status-${escapeHtml(a.status)} ${isSel ? "selected" : ""}" onclick="selectAlert('${escapeHtml(a.event_id)}')" tabindex="0" role="button" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectAlert('${escapeHtml(a.event_id)}');}">
+            <div class="alert-item status-${escapeHtml(a.status)} ${isSel ? "selected" : ""}" data-alert-index="${index}" tabindex="0" role="button">
               <div class="alert-top">
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                   <span class="badge b-${escapeHtml(a.type)}">${escapeHtml(typeLabel(a.type))}</span>
@@ -1202,16 +1212,29 @@
               </div>
               <div class="meta-grid">
                 <div>worker_id: <strong>${escapeHtml(a.worker_id || "--")}</strong> (${escapeHtml(a.worker_name || "--")})</div>
-                <div>voltage_v: <strong>${a.voltage_v != null ? a.voltage_v.toFixed(2) + "V" : "--"}</strong> (${a.battery_pct ?? "--"}%)</div>
-                <div>location_age_s: <strong>${a.latest_location_age_s != null ? a.latest_location_age_s + "s" : "定位中"}</strong></div>
+                <div>voltage_v: <strong>${escapeHtml(a.voltage_v != null ? a.voltage_v.toFixed(2) + "V" : "--")}</strong> (${escapeHtml(a.battery_pct ?? "--")}%)</div>
+                <div>location_age_s: <strong>${escapeHtml(a.latest_location_age_s != null ? a.latest_location_age_s + "s" : "定位中")}</strong></div>
                 <div>loc_source: <strong>${escapeHtml(a.latest_loc_source || "--")}</strong></div>
-                <div>坐标: <strong>${a.latest_lat != null ? a.latest_lat.toFixed(5) + "," + a.latest_lon.toFixed(5) : "搜星中"}</strong></div>
+                <div>坐标: <strong>${escapeHtml(a.latest_lat != null ? a.latest_lat.toFixed(5) + "," + a.latest_lon.toFixed(5) : "搜星中")}</strong></div>
                 <div class="meta-wide">event_id: <strong>${escapeHtml(a.event_id)}</strong></div>
               </div>
               ${actions}
             </div>
           `;
         }).join("");
+        listEl.querySelectorAll("[data-alert-index]").forEach(item => {
+          const alert = alerts[Number(item.dataset.alertIndex)];
+          item.addEventListener("click", () => selectAlert(alert.event_id));
+          item.addEventListener("keydown", event => {
+            if (event.target === item && (event.key === "Enter" || event.key === " ")) {
+              event.preventDefault();
+              selectAlert(alert.event_id);
+            }
+          });
+          item.querySelector(".alert-actions").addEventListener("click", event => event.stopPropagation());
+          item.querySelector(".alert-ack")?.addEventListener("click", () => ackAlert(alert.device_id, alert.event_id));
+          item.querySelector(".alert-resolve")?.addEventListener("click", () => resolveAlert(alert.device_id, alert.event_id));
+        });
       }
 
       const selAlert = alerts.find(a => a.event_id === state.selectedAlertId) || alerts[0] || null;
@@ -1361,8 +1384,9 @@
         ? `GNSS ${last.mode} 精定位（${last.sats}星）`
         : `${last.src.toUpperCase()} 粗定位（等待补发）`;
       mapCoords.textContent = `WGS84 ${last.lat.toFixed(6)}, ${last.lon.toFixed(6)} · 位置年龄 ${last.age ?? "--"}s · 跃迁 ${pts.length} 点`;
-      mapLinks.innerHTML = last.amap
-        ? `<a href="${escapeHtml(last.amap)}" target="_blank" rel="noopener">在高德地图打开（已 GCJ-02 纠偏）↗</a>`
+      const mapUrl = safeMapUrl(last.amap);
+      mapLinks.innerHTML = mapUrl
+        ? `<a href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener noreferrer">在高德地图打开（已 GCJ-02 纠偏）↗</a>`
         : "";
     }
 

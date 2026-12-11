@@ -527,13 +527,41 @@ def make_handler(store, bridge, director, public_url=""):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
         def _read_json(self):
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json({"ok": False, "error": "Content-Type must be application/json"}, code=415)
+                return None
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._send_json({"ok": False, "error": "invalid Content-Length"}, code=400)
+                return None
+            if length < 0 or length > 65536:
+                self._send_json({"ok": False, "error": "request body too large"}, code=413)
+                return None
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8", errors="replace") or "{}")
+            try:
+                val = json.loads(raw.decode("utf-8") or "{}")
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"invalid json: {e}"}, code=400)
+                return None
+            if not isinstance(val, dict):
+                self._send_json({"ok": False, "error": "JSON object required"}, code=400)
+                return None
+            return val
+
+        def do_OPTIONS(self):
+            self.send_response(405)
+            self.send_header("Allow", "GET, HEAD, POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -549,6 +577,10 @@ def make_handler(store, bridge, director, public_url=""):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -594,10 +626,8 @@ def make_handler(store, bridge, director, public_url=""):
         def do_POST(self):
             parsed = urlparse(self.path)
             path = parsed.path
-            try:
-                body = self._read_json()
-            except Exception as e:
-                self._send_json({"error": f"invalid json: {e}"}, code=400)
+            body = self._read_json()
+            if body is None:
                 return
 
             if path == "/api/alerts/ack":
@@ -676,7 +706,7 @@ def make_handler(store, bridge, director, public_url=""):
 
 
 def create_server(
-    host="0.0.0.0",
+    host="127.0.0.1",
     port=8091,
     db_path=None,
     broker="broker.emqx.io",
@@ -708,7 +738,7 @@ def create_server(
 
 def main():
     parser = argparse.ArgumentParser(description="UniKnect Lone Worker SOS / Fall Detection Dispatch Server")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--db", default=os.path.join(SERVER_DIR, "sos_beacon.db"))
     parser.add_argument("--broker", default="broker.emqx.io")

@@ -2,6 +2,15 @@
 
 本文件记录 `uniknect-sos-beacon` 的版本变化。
 
+## v1.1.0 (2026-12-11)
+
+### 安全与部署加固
+
+- `web/sos_beacon.html` 移除动态告警列表中的内联 `onclick`/`onkeydown` 事件拼接，改为 DOM 事件绑定，并对高德地图链接增加 `safeMapUrl`（`http:`/`https:`）协议校验与全字段 HTML 转义；新增 `tests/frontend_xss.js` 回归测试。
+- `server/sos_beacon_server.py` 与 `tools/sos_oneclick.py` 默认监听改为 `127.0.0.1`；补齐安全响应头、`OPTIONS` 405、`Content-Type: application/json` 与 64 KiB JSON 请求体上限保护。
+- `scripts/deploy_sos_beacon_cloud.sh` 仅允许 `SCHEME=https`，要求显式指定 `extra-broker`（`host:port` 或 `none`），根路径站点同步前预检完整证书对，Nginx 变更失败自动回滚，子路径片段拒绝非 HTTPS 请求。
+- 新增 `tests/test_cloud_deploy_safety.py` 与 `tests/test_http_security.py`，并全量接入 `tools/sos_oneclick.py` 与 GitHub Actions CI。
+
 ## v1.0.0 (2026-12-11)
 
 整理 SOS 固件、调度台与配套工具。

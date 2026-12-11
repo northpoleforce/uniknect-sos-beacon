@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # 通用 Linux VPS 一键部署脚本（将孤岗工人 SOS / 跌倒信标调度台部署至自有服务器）
 # 用法：
-#   ./scripts/deploy_sos_beacon_cloud.sh <ssh-host> <public-domain> [subpath] [extra-broker]
+#   ./scripts/deploy_sos_beacon_cloud.sh <ssh-host> <public-domain> [subpath] <extra-broker>
 # 示例：
-#   ./scripts/deploy_sos_beacon_cloud.sh root@your-vps.example.com sos.example.com / broker.emqx.io:1883
-#   ./scripts/deploy_sos_beacon_cloud.sh my-vps sos.example.com /sos broker.emqx.io:1883
+#   ./scripts/deploy_sos_beacon_cloud.sh root@your-vps.example.com sos.example.com / none
+#   ./scripts/deploy_sos_beacon_cloud.sh my-vps sos.example.com /sos none
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] || [ "$#" -lt 2 ]; then
   cat <<'USAGE'
 用法:
-  ./scripts/deploy_sos_beacon_cloud.sh <ssh-host> <public-domain> [subpath] [extra-broker]
+  ./scripts/deploy_sos_beacon_cloud.sh <ssh-host> <public-domain> [subpath] <extra-broker>
 
 参数说明:
   ssh-host       SSH 目标主机（例如 root@203.0.113.10 或 ~/.ssh/config 中的别名）
   public-domain  对外提供服务的域名（例如 sos.example.com）
   subpath        挂载路径，默认 "/"；挂在已有站点子路径时传 "/sos"
-  extra-broker   额外同时订阅的公共/备用 MQTT Broker（默认 "broker.emqx.io:1883"，传 "none" 禁用）
+  extra-broker   额外订阅的 MQTT Broker（必须指定；传 "none" 禁用）
 
 环境变量（可选）:
   REMOTE_DIR     远端安装目录，默认 /opt/quectel-sos-beacon
@@ -24,7 +24,7 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] || [ "$#" -lt 2 ]; then
   BIND_PORT      后端监听本机端口，默认 8091
   PRIMARY_BROKER 主 MQTT Broker，默认 127.0.0.1
   PRIMARY_PORT   主 MQTT 端口，默认 1883
-  SCHEME         对外协议（https 或 http），默认 https
+  SCHEME         对外协议，仅支持 https
 USAGE
   exit 1
 fi
@@ -33,7 +33,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REMOTE_HOST="$1"
 PUBLIC_DOMAIN="$2"
 RAW_SUBPATH="${3:-/}"
-EXTRA_BROKER="${4:-broker.emqx.io:1883}"
+EXTRA_BROKER="${4:-}"
 
 REMOTE_DIR="${REMOTE_DIR:-/opt/quectel-sos-beacon}"
 SERVICE_NAME="${SERVICE_NAME:-quectel-sos-beacon}"
@@ -42,6 +42,10 @@ BIND_PORT="${BIND_PORT:-8091}"
 PRIMARY_BROKER="${PRIMARY_BROKER:-127.0.0.1}"
 PRIMARY_PORT="${PRIMARY_PORT:-1883}"
 SCHEME="${SCHEME:-https}"
+if [ "$SCHEME" != "https" ]; then
+  echo "[ERROR] 云部署只支持 HTTPS；请在隔离环境自行配置本地测试" >&2
+  exit 1
+fi
 
 # 规范化挂载路径：根路径为 "/"，子路径为 "/sos/"（不带尾斜杠形式为 "/sos"）
 SUBPATH_TRIM="$(echo "$RAW_SUBPATH" | sed 's#^/*##; s#/*$##')"
@@ -55,6 +59,12 @@ fi
 PUBLIC_URL="${SCHEME}://${PUBLIC_DOMAIN}${URL_PATH}"
 
 echo "=== 部署孤岗工人 SOS / 跌倒信标调度台 -> ${REMOTE_HOST} (${PUBLIC_URL}) ==="
+
+# 每次部署都要求明确选择，避免既有设备因默认值变化而断联。
+if [[ "$EXTRA_BROKER" != "none" && ! "$EXTRA_BROKER" =~ ^[a-zA-Z0-9._-]+:[0-9]+$ ]]; then
+  echo "[ERROR] 必须显式指定 extra-broker 为 host:port 或 none；先核对既有设备的 Broker" >&2
+  exit 1
+fi
 
 # 1. 部署前本地静态语法校验
 python3 -m py_compile \
@@ -87,6 +97,17 @@ cleanup_ssh() {
   rm -f "$CTRL_SOCK"
 }
 trap cleanup_ssh EXIT
+
+# 根路径站点需要现成证书，避免同步或重启后才发现缺失。
+ssh $SSH_OPTS "$REMOTE_HOST" bash -s -- "$PUBLIC_DOMAIN" "$SUBPATH_CLEAN" <<'PREFLIGHT_EOF'
+set -euo pipefail
+if [ -z "$2" ]; then
+  cert="/etc/letsencrypt/live/$1"
+  if [ ! -f "$cert/fullchain.pem" ] || [ ! -f "$cert/privkey.pem" ]; then
+    echo "[ERROR] 根路径站点缺少 HTTPS 证书，部署已中止: $cert" >&2; exit 1
+  fi
+fi
+PREFLIGHT_EOF
 
 for attempt in 1 2 3; do
   if ssh $SSH_OPTS "$REMOTE_HOST" "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/server ${REMOTE_DIR}/web ${REMOTE_DIR}/micropython/sos_beacon"; then
@@ -147,6 +168,95 @@ if [ -n "$EXTRA_BROKER" ] && [ "$EXTRA_BROKER" != "none" ]; then
   EXTRA_ARGS="--extra-broker ${EXTRA_BROKER}"
 fi
 
+
+# 若远端安装了 Nginx，按根路径或子路径生成对应配置并校验重载
+if command -v nginx >/dev/null 2>&1; then
+# 在校验通过前保存每个受影响的配置和链接，失败时恢复原样。
+NGINX_BACKUP_DIR="$(mktemp -d)"
+NGINX_PATHS=()
+backup_nginx_path() {
+  local path="$1" index="${#NGINX_PATHS[@]}"
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    echo "[ERROR] Nginx 配置路径是目录: $path" >&2; exit 1
+  fi
+  NGINX_PATHS+=("$path")
+  if [ -e "$path" ] || [ -L "$path" ]; then cp -a -- "$path" "$NGINX_BACKUP_DIR/$index"; fi
+}
+rollback_nginx() {
+  local status=$? index path
+  trap - EXIT
+  for index in "${!NGINX_PATHS[@]}"; do
+    path="${NGINX_PATHS[$index]}"
+    rm -f -- "$path"
+    if [ -e "$NGINX_BACKUP_DIR/$index" ] || [ -L "$NGINX_BACKUP_DIR/$index" ]; then
+      cp -a -- "$NGINX_BACKUP_DIR/$index" "$path"
+    fi
+  done
+  rm -rf -- "$NGINX_BACKUP_DIR"
+  exit "$status"
+}
+trap rollback_nginx EXIT
+  if [ -z "$SUBPATH_CLEAN" ]; then
+    CONF_FILE="/etc/nginx/sites-available/${SERVICE_NAME}.conf"
+    LINK_FILE="/etc/nginx/sites-enabled/${SERVICE_NAME}.conf"
+    backup_nginx_path "$CONF_FILE"
+    backup_nginx_path "$LINK_FILE"
+    CERT_DIR="/etc/letsencrypt/live/${PUBLIC_DOMAIN}"
+    if [ ! -f "${CERT_DIR}/fullchain.pem" ] || [ ! -f "${CERT_DIR}/privkey.pem" ]; then
+      echo "[ERROR] HTTPS 证书缺失，中止部署: ${CERT_DIR}" >&2; exit 1
+    fi
+    cat >"$CONF_FILE" <<EOF
+server {
+    listen 80;
+    server_name ${PUBLIC_DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name ${PUBLIC_DOMAIN};
+    ssl_certificate ${CERT_DIR}/fullchain.pem;
+    ssl_certificate_key ${CERT_DIR}/privkey.pem;
+
+    location / {
+        proxy_pass http://${BIND_HOST}:${BIND_PORT}/;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 60s;
+    }
+}
+EOF
+    ln -sf "$CONF_FILE" "$LINK_FILE"
+  else
+    mkdir -p /etc/nginx/snippets
+    CONF_FILE="/etc/nginx/snippets/${SERVICE_NAME}.conf"
+    backup_nginx_path "$CONF_FILE"
+    cat >"$CONF_FILE" <<EOF
+# 在已有 HTTPS server {} 块中 include 此文件即可挂载子路径 ${SUBPATH_CLEAN}/
+location = ${SUBPATH_CLEAN} {
+    return 301 ${SCHEME}://\$host${SUBPATH_CLEAN}/;
+}
+
+location ^~ ${SUBPATH_CLEAN}/ {
+    if (\$scheme != https) { return 403; }
+    proxy_pass http://${BIND_HOST}:${BIND_PORT}/;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_read_timeout 60s;
+}
+EOF
+  fi
+
+  nginx -t
+trap - EXIT
+rm -rf -- "$NGINX_BACKUP_DIR"
+fi
+
 cat >/etc/systemd/system/${SERVICE_NAME}.service <<EOF
 [Unit]
 Description=UniKnect Lone Worker SOS & Fall Detection Beacon Dispatch Server
@@ -173,63 +283,7 @@ sleep 2
 systemctl is-active --quiet "${SERVICE_NAME}.service"
 echo "[OK] 远端 systemd 服务 ${SERVICE_NAME} 已运行于 ${BIND_HOST}:${BIND_PORT}"
 
-# 若远端安装了 Nginx，按根路径或子路径生成对应配置并校验重载
 if command -v nginx >/dev/null 2>&1; then
-  if [ -z "$SUBPATH_CLEAN" ]; then
-    CONF_FILE="/etc/nginx/sites-available/${SERVICE_NAME}.conf"
-    LINK_FILE="/etc/nginx/sites-enabled/${SERVICE_NAME}.conf"
-    BACKUP_FILE=""
-    [ -f "$CONF_FILE" ] && BACKUP_FILE="${CONF_FILE}.bak.$$" && cp "$CONF_FILE" "$BACKUP_FILE"
-    cat >"$CONF_FILE" <<EOF
-server {
-    listen 80;
-    server_name ${PUBLIC_DOMAIN};
-
-    location / {
-        proxy_pass http://${BIND_HOST}:${BIND_PORT}/;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_read_timeout 60s;
-    }
-}
-EOF
-    ln -sf "$CONF_FILE" "$LINK_FILE"
-  else
-    mkdir -p /etc/nginx/snippets
-    CONF_FILE="/etc/nginx/snippets/${SERVICE_NAME}.conf"
-    BACKUP_FILE=""
-    [ -f "$CONF_FILE" ] && BACKUP_FILE="${CONF_FILE}.bak.$$" && cp "$CONF_FILE" "$BACKUP_FILE"
-    cat >"$CONF_FILE" <<EOF
-# 在已有 HTTPS server {} 块中 include 此文件即可挂载子路径 ${SUBPATH_CLEAN}/
-location = ${SUBPATH_CLEAN} {
-    return 301 ${SCHEME}://\$host${SUBPATH_CLEAN}/;
-}
-
-location ^~ ${SUBPATH_CLEAN}/ {
-    proxy_pass http://${BIND_HOST}:${BIND_PORT}/;
-    proxy_http_version 1.1;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_read_timeout 60s;
-}
-EOF
-  fi
-
-  if ! nginx -t; then
-    echo "[ERROR] nginx -t 校验失败，正在回滚 ${CONF_FILE}" >&2
-    if [ -n "${BACKUP_FILE:-}" ] && [ -f "$BACKUP_FILE" ]; then
-      mv "$BACKUP_FILE" "$CONF_FILE"
-    else
-      rm -f "$CONF_FILE"
-    fi
-    exit 1
-  fi
-  [ -n "${BACKUP_FILE:-}" ] && rm -f "$BACKUP_FILE"
   systemctl reload nginx
   echo "[OK] Nginx 反向代理配置已校验并重载 (${CONF_FILE})"
 fi

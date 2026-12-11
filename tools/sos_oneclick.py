@@ -395,7 +395,7 @@ def run_full_verification(args):
     # L1-1: pytest
     info("[L1-1] 运行 SOS 信标自动化测试套件 (pytest)...")
     r_test = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_sos_beacon.py"],
+        [sys.executable, "-m", "pytest", "-q", "tests"],
         cwd=ROOT_DIR, capture_output=True, text=True,
     )
     if r_test.returncode == 0:
@@ -465,7 +465,12 @@ def run_full_verification(args):
         assert "非认证生命安全设备" in html_txt
 
         def _post(path, payload):
-            req = urllib.request.Request(base + path, data=json.dumps(payload).encode("utf-8"), method="POST")
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             return json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
 
         r_panic = _post("/api/demo/panic_followup", {})
@@ -558,7 +563,7 @@ def main():
     parser.add_argument("--port", default="", help="指定串口（默认自动探测 ST-LINK /dev/ttyACM*）")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--wait-reset", type=int, default=60, help="串口无响应时自动等待按下黑色 RESET 键的秒数（默认 60s）")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--http-port", type=int, default=8091)
     parser.add_argument("--broker", default="broker.emqx.io")
     parser.add_argument("--mqtt-port", type=int, default=1883)

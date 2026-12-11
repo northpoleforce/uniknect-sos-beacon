@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +33,10 @@ from sos_fall import FallDetector, STATE_COOLDOWN, STATE_IDLE, STATE_PRE_ALERT
 from sos_feedback import BeaconFeedback, split_tts_chunks
 from sos_sensors import BeaconSensors, DualButtonHandler
 from sos_storage import MemoryFileBackend, SOSStorage
+
+
+def test_frontend_xss_regressions():
+    subprocess.run(["node", os.path.join(ROOT_DIR, "tests", "frontend_xss.js")], check=True)
 
 
 class _MockAudio:
@@ -407,9 +412,9 @@ def test_dispatch_store_dedup_followup_and_http_api():
             "worker_id": "W-555", "worker_name": "王五", "voltage_v": 3.88, "battery_pct": 75,
             "lat": 31.2301, "lon": 121.4731, "loc_source": "lbs_cached", "location_age_s": 120,
         }
-        req1 = urllib.request.Request(base + "/api/ingest/alert", data=json.dumps(alert_body).encode(), method="POST")
+        req1 = urllib.request.Request(base + "/api/ingest/alert", data=json.dumps(alert_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
         r1 = json.loads(urllib.request.urlopen(req1).read().decode())
-        req2 = urllib.request.Request(base + "/api/ingest/alert", data=json.dumps(alert_body).encode(), method="POST")
+        req2 = urllib.request.Request(base + "/api/ingest/alert", data=json.dumps(alert_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
         r2 = json.loads(urllib.request.urlopen(req2).read().decode())
         assert r1["duplicate"] is False
         assert r2["duplicate"] is True
@@ -420,7 +425,7 @@ def test_dispatch_store_dedup_followup_and_http_api():
             "device_id": "dev_http_1", "event_id": "loc_001", "alert_event_id": "evt_dup_001",
             "lat": 31.2315, "lon": 121.4748, "loc_source": "gnss", "fix_mode": "3D", "satellites": 11, "location_age_s": 0,
         }
-        req3 = urllib.request.Request(base + "/api/ingest/location", data=json.dumps(loc_body).encode(), method="POST")
+        req3 = urllib.request.Request(base + "/api/ingest/location", data=json.dumps(loc_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
         r3 = json.loads(urllib.request.urlopen(req3).read().decode())
         assert r3["inserted"] is True and r3["jump_m"] > 100.0
 
@@ -428,6 +433,7 @@ def test_dispatch_store_dedup_followup_and_http_api():
         req_ack = urllib.request.Request(
             base + "/api/alerts/ack",
             data=json.dumps({"device_id": "dev_http_1", "event_id": "evt_dup_001", "operator": "陈值班"}).encode(),
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
         rack = json.loads(urllib.request.urlopen(req_ack).read().decode())
@@ -436,13 +442,14 @@ def test_dispatch_store_dedup_followup_and_http_api():
         req_res = urllib.request.Request(
             base + "/api/alerts/resolve",
             data=json.dumps({"device_id": "dev_http_1", "event_id": "evt_dup_001", "note": "已安全撤离"}).encode(),
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
         rres = json.loads(urllib.request.urlopen(req_res).read().decode())
         assert rres["alert"]["status"] == "RESOLVED"
 
         # 验证演播台 fall_waveform 与 offline_retry 场景
-        req_d = urllib.request.Request(base + "/api/demo/fall_waveform", data=b"{}", method="POST")
+        req_d = urllib.request.Request(base + "/api/demo/fall_waveform", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
         rd = json.loads(urllib.request.urlopen(req_d).read().decode())
         assert rd["ok"] is True and rd["result"]["alert"]["fall_metrics"]["impact_peak_g"] >= 3.0
     finally:
@@ -651,6 +658,7 @@ def test_end_to_end_real_loopback_mqtt_broker():
         req = urllib.request.Request(
             base + "/api/alerts/ack",
             data=json.dumps({"device_id": dev_id, "event_id": alert["event_id"], "operator": "总控中心"}).encode(),
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
         urllib.request.urlopen(req).read()
@@ -665,6 +673,7 @@ def test_end_to_end_real_loopback_mqtt_broker():
         req_cfg = urllib.request.Request(
             base + "/api/config",
             data=json.dumps({"device_id": dev_id, "config": {"worker_id": "W-E2E-888", "freefall_g": 0.40}}).encode(),
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
         urllib.request.urlopen(req_cfg).read()
