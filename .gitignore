@@ -1,0 +1,36 @@
+# Python 字节码与测试缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# 运行期 SQLite 数据库与录波导出文件
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+exports/
+*.csv
+*.jsonl
+
+# 敏感配置、密钥与证书
+.env
+.env.*
+*.pem
+*.key
+*.crt
+
+# 系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
